@@ -35,6 +35,14 @@ to find IDOR / BOLA and missing-authorization bugs across a whole application wh
 - **Several roles at once** (new in 1.3): put `[user]`, `[support]`, `[other-tenant]` … sections in the identity box, each with its own headers and rewrite rules. Every request is replayed once per role; the verdict column names the roles that got through (e.g. `BYPASSED (support) · ENFORCED (user)`) and each role gets its own viewer tab.
 - **Reports & saved results** (new in 1.3): *Export report…* (HTML / Markdown with evidence) and results that survive a Burp restart.
 
+## Compared with similar extensions
+
+Autorize, Auth Analyzer, AuthMatrix and Multi Session Replay also replay traffic with other sessions. AuthGuard's focus is fewer false verdicts and less set-up:
+
+- **Similarity that ignores volatile values** (timestamps, CSRF tokens, request ids) plus **privileged data markers**, so a bypass is reported even when the page looks different, and a "same length" page is not reported when it is only an error page.
+- **Several roles and an unauthenticated variant in one pass**, each role with its own header set *and* its own regex rewrite rules (e.g. a different tenant id per role).
+- **Scanner issues with evidence**, HTML / Markdown reports and results saved in the Burp project.
+
 ## How it works
 
 1. A response arrives in Proxy for an in-scope, non-static request.
@@ -104,6 +112,14 @@ Every issue includes a full description, remediation advice and highlighted requ
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 
+## Security and performance
+
+- **Burp networking only**: every request goes through Burp (upstream proxies, session handling rules and scope apply).
+- **No work on Burp's UI or HTTP threads**: network activity runs in background workers that stop when the extension is unloaded.
+- **Large projects**: evidence is kept in Burp temporary files, site-map walks are limited to the target scope.
+- **Hostile targets**: values from HTTP traffic are never rendered as HTML in the extension's UI, issues or reports.
+- **Offline**: no online service is needed; everything ships in the JAR.
+
 ## Building from source
 
 Requires a JDK **17 or newer** (`javac`, `jar` on `PATH`). Nothing else: the build script downloads the Montoya API from Maven Central,
@@ -160,7 +176,7 @@ build.sh / build.ps1                         one-command build without Maven
 | [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
 | [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Raider](https://github.com/BegdeBekir/GraphQL-Raider) | GraphQL security testing & schema explorer |
+| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
 | [SecretSweep](https://github.com/BegdeBekir/SecretSweep) | Secrets, API keys & endpoint discovery in responses |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
 | [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |
