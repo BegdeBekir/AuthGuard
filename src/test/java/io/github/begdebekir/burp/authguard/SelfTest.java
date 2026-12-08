@@ -1,6 +1,6 @@
-package com.begdebekir.burp.authguard;
+package io.github.begdebekir.burp.authguard;
 
-import com.begdebekir.burp.test.T;
+import io.github.begdebekir.burp.test.T;
 
 import java.util.regex.Pattern;
 

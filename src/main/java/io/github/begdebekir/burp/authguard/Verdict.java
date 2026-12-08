@@ -1,6 +1,6 @@
-package com.begdebekir.burp.authguard;
+package io.github.begdebekir.burp.authguard;
 
-import com.begdebekir.burp.common.Similarity;
+import io.github.begdebekir.burp.common.Similarity;
 
 import java.util.ArrayList;
 import java.util.List;
