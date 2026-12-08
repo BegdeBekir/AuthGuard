@@ -2,6 +2,7 @@ package io.github.begdebekir.burp.authguard;
 
 import io.github.begdebekir.burp.test.T;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 public class SelfTest {
@@ -27,6 +28,10 @@ public class SelfTest {
         var r = Verdict.parseRules("id=1 => id=2\n# x => y\n");
         T.eq("parses one rule", 1, r.size());
         T.eq("rule replacement", "id=2", r.get(0)[1]);
+        T.eq("marker leak = bypass despite different layout", Verdict.BYPASSED, Verdict.judge(200, "<h1>Admin</h1><p>ceo@acme.test</p>" + "x".repeat(400), 200, "<div>other layout</div><span>ceo@acme.test</span>", null, List.of("ceo@acme.test")));
+        T.eq("marker only in test response is ignored", null, Verdict.leakedMarker("<p>hi</p>", "<p>ceo@acme.test</p>", List.of("ceo@acme.test")));
+        T.check("short markers ignored", Verdict.leakedMarker("abc", "abc", List.of("ab")) == null);
+        T.eq("markers parsed, comments skipped", List.of("a@b.test", "tenant-9"), Verdict.parseMarkers("# c\na@b.test\n\n tenant-9 \n"));
         T.done();
     }
 }

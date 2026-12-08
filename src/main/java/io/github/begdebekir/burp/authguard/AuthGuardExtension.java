@@ -51,6 +51,7 @@ public class AuthGuardExtension implements BurpExtension {
     private JToggleButton enabled;
     private JTextArea lowPrivHeaders;
     private JTextArea replaceRules;
+    private JTextArea markers;
     private JTextField unauthStrip;
     private JTextField enforcedRegex;
     private JTextField ignoreMethods;
@@ -102,9 +103,12 @@ public class AuthGuardExtension implements BurpExtension {
         JButton save = Ui.button("Save settings", e -> saveSettings());
         JButton reset = Ui.button("Reset dedupe cache", e -> seen.clear());
 
+        markers = Ui.area(3, Ui.pref(api, "ag.markers", "# Optional: data only the privileged user may see, one per line\n# e.g. admin@corp.example, another tenant's name, an API key prefix\n"), Ui.mono(api));
+        markers.setToolTipText("If a replayed response contains one of these values (and the original does too), it is a bypass even when the page looks different.");
         JPanel left = Ui.stack(
                 Ui.titled("Low-privilege identity (headers)", Ui.scroll(lowPrivHeaders)),
-                Ui.titled("Request rewrite rules", Ui.scroll(replaceRules)));
+                Ui.titled("Request rewrite rules", Ui.scroll(replaceRules)),
+                Ui.titled("Privileged data markers (leak = bypass)", Ui.scroll(markers)));
         JPanel right = Ui.stack(
                 Ui.field("Headers removed for unauth test: ", unauthStrip),
                 Ui.field("'Access denied' regex: ", enforcedRegex),
@@ -136,6 +140,7 @@ public class AuthGuardExtension implements BurpExtension {
     private void saveSettings() {
         Ui.savePref(api, "ag.headers", lowPrivHeaders.getText());
         Ui.savePref(api, "ag.rules", replaceRules.getText());
+        Ui.savePref(api, "ag.markers", markers.getText());
         Ui.savePref(api, "ag.strip", unauthStrip.getText());
         Ui.savePref(api, "ag.enforced", enforcedRegex.getText());
         Ui.savePref(api, "ag.ignoreMethods", ignoreMethods.getText());
@@ -214,14 +219,14 @@ public class AuthGuardExtension implements BurpExtension {
         Verdict lowV = null;
         if (hasIdentity) {
             low = Net.send(api, asLowPriv(req));
-            lowV = Verdict.judge(os, ob, Net.status(low), Net.body(low), denied);
+            lowV = Verdict.judge(os, ob, Net.status(low), Net.body(low), denied, Verdict.parseMarkers(markers.getText()));
             if (low != null) msgs.put("Low-priv", low);
         }
         HttpRequestResponse un = null;
         Verdict unV = null;
         if (testUnauth.isSelected()) {
             un = Net.send(api, asUnauth(req));
-            unV = Verdict.judge(os, ob, Net.status(un), Net.body(un), denied);
+            unV = Verdict.judge(os, ob, Net.status(un), Net.body(un), denied, Verdict.parseMarkers(markers.getText()));
             if (un != null) msgs.put("Unauth", un);
         }
         if (lowV == null && unV == null) return;

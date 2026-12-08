@@ -31,6 +31,7 @@ to find IDOR / BOLA and missing-authorization bugs across a whole application wh
 - **Noise control**: in-scope only, skip static files, ignore methods (e.g. `OPTIONS`), test each endpoint once.
 - **Burp issues** for confirmed bypasses (Pro), colour-coded results, CSV export, Send to Repeater / Organizer.
 - All settings are **persisted** across Burp restarts.
+- **Privileged data markers** (new in 1.2): list values only the privileged user may see (an admin e-mail, another tenant's name, an API-key prefix). If a replay leaks one of them it is **BYPASSED** even when the page looks completely different.
 
 ## How it works
 
