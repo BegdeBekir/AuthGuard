@@ -34,6 +34,7 @@ to find IDOR / BOLA and missing-authorization bugs across a whole application wh
 - **Privileged data markers** (new in 1.2): list values only the privileged user may see (an admin e-mail, another tenant's name, an API-key prefix). If a replay leaks one of them it is **BYPASSED** even when the page looks completely different.
 - **Several roles at once** (new in 1.3): put `[user]`, `[support]`, `[other-tenant]` … sections in the identity box, each with its own headers and rewrite rules. Every request is replayed once per role; the verdict column names the roles that got through (e.g. `BYPASSED (support) · ENFORCED (user)`) and each role gets its own viewer tab.
 - **Reports & saved results** (new in 1.3): *Export report…* (HTML / Markdown with evidence) and results that survive a Burp restart.
+- **Access matrix** (new in 1.4): *Access matrix…* writes the classic endpoint × role grid (HTML, Markdown or CSV) — one column per configured role plus *Unauthenticated*, each cell BYPASSED / SUSPICIOUS / ENFORCED. It is built from the saved results, so it also works after a restart, and it is ready to paste into a report.
 
 ## Compared with similar extensions
 
@@ -41,7 +42,7 @@ Autorize, Auth Analyzer, AuthMatrix and Multi Session Replay also replay traffic
 
 - **Similarity that ignores volatile values** (timestamps, CSRF tokens, request ids) plus **privileged data markers**, so a bypass is reported even when the page looks different, and a "same length" page is not reported when it is only an error page.
 - **Several roles and an unauthenticated variant in one pass**, each role with its own header set *and* its own regex rewrite rules (e.g. a different tenant id per role).
-- **Scanner issues with evidence**, HTML / Markdown reports and results saved in the Burp project.
+- **Access matrix export** (endpoint × role grid in HTML / Markdown / CSV), scanner issues with evidence, reports and results saved in the Burp project.
 
 ## How it works
 
@@ -79,6 +80,8 @@ Autorize, Auth Analyzer, AuthMatrix and Multi Session Replay also replay traffic
 
 You can also right-click any request(s) anywhere in Burp → **Test access control with AuthGuard**.
 
+When you are done, click **Access matrix…** to export the endpoint × role overview for your report.
+
 ## Settings
 
 | Setting | Description |
@@ -106,9 +109,9 @@ Every issue includes a full description, remediation advice and highlighted requ
 
 | Capability | Professional | Community |
 |---|:---:|:---:|
-| AuthGuard tab, context menu, results table | ✅ | ✅ |
-| Automatic (Proxy-driven) analysis | ✅ | ✅ |
-| Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
+| AuthGuard tab and context-menu actions | ✅ | ✅ |
+| Automatic analysis of Proxy traffic (replays Proxy traffic with the other identities) | ✅ | ✅ |
+| Issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 

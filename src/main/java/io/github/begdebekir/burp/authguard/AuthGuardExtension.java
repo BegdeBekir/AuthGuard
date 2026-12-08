@@ -128,6 +128,7 @@ public class AuthGuardExtension implements BurpExtension {
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class});
         table.persistIn("table");
         table.setColumnWidths(45, 60, 480, 90, 90, 120, 90, 120);
+        table.addToolbarComponent(Ui.button("Access matrix…", e -> exportMatrix()));
 
         JPanel top = new JPanel(new BorderLayout());
         top.add(Ui.header("AuthGuard — access control tester",
@@ -139,6 +140,39 @@ public class AuthGuardExtension implements BurpExtension {
         root.add(top, BorderLayout.NORTH);
         root.add(table, BorderLayout.CENTER);
         return root;
+    }
+
+    /** Endpoint × identity matrix of the current results. */
+    AccessMatrix matrix() {
+        List<String[]> rows = new ArrayList<>();
+        for (ResultsTable.Row r : table.rows())
+            rows.add(new String[]{String.valueOf(r.value(1)), String.valueOf(r.value(2)), String.valueOf(r.value(5)), String.valueOf(r.value(7))});
+        List<String> order = new ArrayList<>();
+        for (Verdict.Role r : roles()) order.add(r.name());
+        return AccessMatrix.build(rows, order);
+    }
+
+    private void exportMatrix() {
+        AccessMatrix m = matrix();
+        if (m.cells.isEmpty()) {
+            JOptionPane.showMessageDialog(Ui.parent(api, table), "No results yet.");
+            return;
+        }
+        JFileChooser fc = new JFileChooser();
+        fc.setSelectedFile(new java.io.File("access-matrix.html"));
+        fc.setDialogTitle("Save access matrix (.html, .md or .csv)");
+        if (fc.showSaveDialog(Ui.parent(api, table)) != JFileChooser.APPROVE_OPTION) return;
+        java.io.File f = fc.getSelectedFile();
+        String n = f.getName().toLowerCase();
+        String text = n.endsWith(".md") ? m.markdown() : n.endsWith(".csv") ? m.csv() : m.html();
+        Workers.run(api, pool, () -> {
+            try {
+                java.nio.file.Files.writeString(f.toPath(), text, java.nio.charset.StandardCharsets.UTF_8);
+                api.logging().logToOutput(NAME + ": access matrix written to " + f);
+            } catch (java.io.IOException ex) {
+                api.logging().logToError(NAME + ": could not write " + f + ": " + ex.getMessage());
+            }
+        });
     }
 
     private void saveSettings() {
