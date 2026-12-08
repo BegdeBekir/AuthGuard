@@ -26,6 +26,7 @@ import java.awt.*;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -86,7 +87,9 @@ public class AuthGuardExtension implements BurpExtension {
         enabled.addActionListener(e -> enabled.setText(enabled.isSelected() ? "AuthGuard is ON" : "AuthGuard is OFF"));
 
         lowPrivHeaders = Ui.area(5, Ui.pref(api, "ag.headers",
-                "# Headers of the LOW-PRIVILEGE user (replace the originals)\n# Cookie: session=LOW_PRIV_SESSION\n# Authorization: Bearer LOW_PRIV_TOKEN\n"), mono);
+                "# Headers of the LOW-PRIVILEGE user (replace the originals)\n# Cookie: session=LOW_PRIV_SESSION\n# Authorization: Bearer LOW_PRIV_TOKEN\n"
+                        + "# Several roles? Start each with a [name] line, optionally with its own rewrite rules:\n"
+                        + "# [user]\n# Cookie: session=USER_SESSION\n# [other-tenant]\n# Cookie: session=TENANT_B_SESSION\n# tenant_id=1 => tenant_id=2\n"), mono);
         replaceRules = Ui.area(3, Ui.pref(api, "ag.rules",
                 "# Optional raw request rewrites:  regex => replacement\n# csrf_token=[a-f0-9]+ => csrf_token=LOWPRIV_CSRF\n"), mono);
         unauthStrip = new JTextField(Ui.pref(api, "ag.strip", "Cookie, Authorization, X-Api-Key, X-Auth-Token, X-Access-Token"), 40);
@@ -106,7 +109,7 @@ public class AuthGuardExtension implements BurpExtension {
         markers = Ui.area(3, Ui.pref(api, "ag.markers", "# Optional: data only the privileged user may see, one per line\n# e.g. admin@corp.example, another tenant's name, an API key prefix\n"), Ui.mono(api));
         markers.setToolTipText("If a replayed response contains one of these values (and the original does too), it is a bypass even when the page looks different.");
         JPanel left = Ui.stack(
-                Ui.titled("Low-privilege identity (headers)", Ui.scroll(lowPrivHeaders)),
+                Ui.titled("Low-privilege identities (headers; [role] lines for several)", Ui.scroll(lowPrivHeaders)),
                 Ui.titled("Request rewrite rules", Ui.scroll(replaceRules)),
                 Ui.titled("Privileged data markers (leak = bypass)", Ui.scroll(markers)));
         JPanel right = Ui.stack(
@@ -123,6 +126,7 @@ public class AuthGuardExtension implements BurpExtension {
         table = new ResultsTable(api,
                 new String[]{"#", "Method", "URL", "Original", "Low-priv", "Low-priv verdict", "Unauth", "Unauth verdict"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class, String.class});
+        table.persistIn("table");
         table.setColumnWidths(45, 60, 480, 90, 90, 120, 90, 120);
 
         JPanel top = new JPanel(new BorderLayout());
@@ -166,12 +170,21 @@ public class AuthGuardExtension implements BurpExtension {
         return true;
     }
 
-    HttpRequest asLowPriv(HttpRequest req) {
+    /** The replay identities; the global rewrite rules alone count as one identity. */
+    List<Verdict.Role> roles() {
+        List<Verdict.Role> roles = Verdict.parseRoles(lowPrivHeaders.getText());
+        if (roles.isEmpty() && !Verdict.parseRules(replaceRules.getText()).isEmpty())
+            roles = List.of(new Verdict.Role("Low-priv", List.of(), List.of()));
+        return roles;
+    }
+
+    HttpRequest asLowPriv(HttpRequest req, Verdict.Role role) {
         HttpRequest r = req;
-        for (String[] h : Verdict.parseHeaders(lowPrivHeaders.getText())) {
+        for (String[] h : role.headers()) {
             r = Net.removeHeaderAll(r, h[0]).withAddedHeader(h[0], h[1]);
         }
-        List<String[]> rules = Verdict.parseRules(replaceRules.getText());
+        List<String[]> rules = new ArrayList<>(role.rules());
+        rules.addAll(Verdict.parseRules(replaceRules.getText()));
         if (!rules.isEmpty()) {
             String raw = r.toString();
             for (String[] rule : rules) {
@@ -209,18 +222,31 @@ public class AuthGuardExtension implements BurpExtension {
         int os = original.response().statusCode();
         String ob = original.response().bodyToString();
         Pattern denied = enforcedPattern();
-        boolean hasIdentity = !Verdict.parseHeaders(lowPrivHeaders.getText()).isEmpty()
-                || !Verdict.parseRules(replaceRules.getText()).isEmpty();
+        List<Verdict.Role> roles = roles();
+        boolean multi = roles.size() > 1 || (roles.size() == 1 && !roles.get(0).name().equals("Low-priv"));
 
         LinkedHashMap<String, HttpRequestResponse> msgs = new LinkedHashMap<>();
         msgs.put("Original", original);
 
+        // Replay once per role; the row shows the worst verdict and names the roles it applies to.
         HttpRequestResponse low = null;
         Verdict lowV = null;
-        if (hasIdentity) {
-            low = Net.send(api, asLowPriv(req));
-            lowV = Verdict.judge(os, ob, Net.status(low), Net.body(low), denied, Verdict.parseMarkers(markers.getText()));
-            if (low != null) msgs.put("Low-priv", low);
+        List<String> lowCells = new ArrayList<>(), bypassRoles = new ArrayList<>();
+        Map<Verdict, List<String>> byVerdict = new java.util.EnumMap<>(Verdict.class);
+        for (Verdict.Role role : roles) {
+            HttpRequestResponse r = Net.send(api, asLowPriv(req, role));
+            Verdict v = Verdict.judge(os, ob, Net.status(r), Net.body(r), denied, Verdict.parseMarkers(markers.getText()));
+            if (r != null) msgs.put(multi ? "Low-priv: " + role.name() : "Low-priv", r);
+            lowCells.add((multi ? role.name() + " " : "") + (r == null ? "-" : Net.status(r) + " / " + Net.length(r)));
+            byVerdict.computeIfAbsent(v, k -> new ArrayList<>()).add(role.name());
+            if (v == Verdict.BYPASSED) bypassRoles.add(role.name());
+            if (lowV == null || rank(v) > rank(lowV)) { lowV = v; low = r; }
+        }
+        String lowVerdictCell = lowV == null ? "-" : lowV.name();
+        if (multi && lowV != null) {
+            List<String> parts = new ArrayList<>();
+            byVerdict.forEach((v, names) -> parts.add(v.name() + " (" + String.join(", ", names) + ")"));
+            lowVerdictCell = String.join(" · ", parts);
         }
         HttpRequestResponse un = null;
         Verdict unV = null;
@@ -237,21 +263,25 @@ public class AuthGuardExtension implements BurpExtension {
         table.add(new Object[]{
                 counter.incrementAndGet(), req.method(), req.url(),
                 os + " / " + original.response().body().length(),
-                low == null ? "-" : Net.status(low) + " / " + Net.length(low),
-                lowV == null ? "-" : lowV.name(),
+                lowCells.isEmpty() ? "-" : String.join(" · ", lowCells),
+                lowVerdictCell,
                 un == null ? "-" : Net.status(un) + " / " + Net.length(un),
                 unV == null ? "-" : unV.name()}, color, msgs);
         if (bypass) bypassCount.incrementAndGet();
         Ui.later(() -> stats.setText("Tested: " + counter.get() + " | Bypassed: " + bypassCount.get()));
 
         if (bypass && reportIssues.isSelected()) {
-            report(original, lowV == Verdict.BYPASSED ? low : null, unV == Verdict.BYPASSED ? un : null);
+            report(original, lowV == Verdict.BYPASSED ? low : null, unV == Verdict.BYPASSED ? un : null, multi ? bypassRoles : List.of());
         }
     }
 
-    private void report(HttpRequestResponse original, HttpRequestResponse low, HttpRequestResponse un) {
+    static int rank(Verdict v) {
+        return v == Verdict.BYPASSED ? 3 : v == Verdict.SUSPICIOUS ? 2 : v == Verdict.ENFORCED ? 1 : 0;
+    }
+
+    private void report(HttpRequestResponse original, HttpRequestResponse low, HttpRequestResponse un, List<String> roleNames) {
         List<String> who = new ArrayList<>();
-        if (low != null) who.add("a <b>low-privilege</b> session");
+        if (low != null) who.add(roleNames.isEmpty() ? "a <b>low-privilege</b> session" : "the role(s) <b>" + Text.html(String.join(", ", roleNames)) + "</b>");
         if (un != null) who.add("<b>no credentials at all</b>");
         String detail = "The request <b>" + Text.html(original.request().method() + " " + original.request().url())
                 + "</b> was replayed with " + String.join(" and ", who)

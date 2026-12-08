@@ -76,6 +76,50 @@ public enum Verdict {
         return out;
     }
 
+    /** One replay identity: its headers and its own rewrite rules (e.g. its user / tenant id). */
+    public record Role(String name, List<String[]> headers, List<String[]> rules) {
+        public boolean isEmpty() { return headers.isEmpty() && rules.isEmpty(); }
+    }
+
+    /**
+     * Parses the identity box. Without section lines it is one role named "Low-priv". With {@code [name]} lines it holds
+     * several roles, each followed by its headers ("Name: value") and optional "regex => replacement" rules:
+     * <pre>
+     * [user]
+     * Cookie: session=abc
+     * [other-tenant]
+     * Cookie: session=def
+     * tenant=acme => tenant=globex
+     * </pre>
+     * Empty roles are dropped.
+     */
+    public static List<Role> parseRoles(String text) {
+        List<Role> out = new ArrayList<>();
+        if (text == null) return out;
+        String name = "Low-priv";
+        StringBuilder body = new StringBuilder();
+        for (String line : text.split("\\r?\\n")) {
+            String l = line.trim();
+            if (l.length() > 2 && l.startsWith("[") && l.endsWith("]")) {
+                addRole(out, name, body.toString());
+                name = l.substring(1, l.length() - 1).trim();
+                body.setLength(0);
+            } else {
+                body.append(line).append('\n');
+            }
+        }
+        addRole(out, name, body.toString());
+        return out;
+    }
+
+    private static void addRole(List<Role> out, String name, String body) {
+        List<String[]> rules = parseRules(body);
+        List<String[]> headers = new ArrayList<>();
+        for (String[] h : parseHeaders(body)) if (!h[0].contains("=>") && !h[1].contains("=>")) headers.add(h);
+        Role r = new Role(name.isEmpty() ? "role " + (out.size() + 1) : name, headers, rules);
+        if (!r.isEmpty()) out.add(r);
+    }
+
     /** Parses "regex => replacement" lines. */
     public static List<String[]> parseRules(String text) {
         List<String[]> out = new ArrayList<>();

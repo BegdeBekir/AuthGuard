@@ -32,6 +32,16 @@ public class SelfTest {
         T.eq("marker only in test response is ignored", null, Verdict.leakedMarker("<p>hi</p>", "<p>ceo@acme.test</p>", List.of("ceo@acme.test")));
         T.check("short markers ignored", Verdict.leakedMarker("abc", "abc", List.of("ab")) == null);
         T.eq("markers parsed, comments skipped", List.of("a@b.test", "tenant-9"), Verdict.parseMarkers("# c\na@b.test\n\n tenant-9 \n"));
+        String nl = String.valueOf((char) 10);
+        var single = Verdict.parseRoles("# comment" + nl + "Cookie: s=1" + nl);
+        T.eq("no sections = one role", 1, single.size());
+        T.eq("default role name", "Low-priv", single.get(0).name());
+        var roles = Verdict.parseRoles("[user]" + nl + "Cookie: s=1" + nl + "[tenant-b]" + nl + "Cookie: s=2" + nl + "\"tenant\":1 => \"tenant\":2" + nl + "[empty]" + nl + "# nothing" + nl);
+        T.eq("two non-empty roles", 2, roles.size());
+        T.eq("second role name", "tenant-b", roles.get(1).name());
+        T.eq("rule with colon is a rule, not a header", 1, roles.get(1).headers().size());
+        T.eq("role rule parsed", "\"tenant\":2", roles.get(1).rules().get(0)[1]);
+        T.check("blank box = no roles", Verdict.parseRoles("# only comments" + nl).isEmpty());
         T.done();
     }
 }

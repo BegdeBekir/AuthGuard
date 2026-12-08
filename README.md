@@ -32,6 +32,8 @@ to find IDOR / BOLA and missing-authorization bugs across a whole application wh
 - **Burp issues** for confirmed bypasses (Pro), colour-coded results, CSV export, Send to Repeater / Organizer.
 - All settings are **persisted** across Burp restarts.
 - **Privileged data markers** (new in 1.2): list values only the privileged user may see (an admin e-mail, another tenant's name, an API-key prefix). If a replay leaks one of them it is **BYPASSED** even when the page looks completely different.
+- **Several roles at once** (new in 1.3): put `[user]`, `[support]`, `[other-tenant]` … sections in the identity box, each with its own headers and rewrite rules. Every request is replayed once per role; the verdict column names the roles that got through (e.g. `BYPASSED (support) · ENFORCED (user)`) and each role gets its own viewer tab.
+- **Reports & saved results** (new in 1.3): *Export report…* (HTML / Markdown with evidence) and results that survive a Burp restart.
 
 ## How it works
 
@@ -63,7 +65,7 @@ to find IDOR / BOLA and missing-authorization bugs across a whole application wh
 
 1. Log in as the **victim / high-privileged** user in your browser (proxied through Burp).
 2. In another browser (or private window) log in as the **attacker / low-privileged** user and copy its `Cookie` / `Authorization` header.
-3. Open the **AuthGuard** tab, paste the headers into *Low-privilege identity (headers)* (one per line), click **Save settings** and switch the **AuthGuard is OFF** toggle to **ON**.
+3. Open the **AuthGuard** tab, paste the headers into *Low-privilege identities* (one per line; to test several roles, put each under a `[role-name]` line), click **Save settings** and switch the **AuthGuard is OFF** toggle to **ON**.
 4. Browse the application as the high-privileged user. Every request is replayed automatically — watch the table fill up.
 5. Red rows are bypasses. Open the *Original* vs *Low-priv* tabs to verify, then *Send to Repeater*.
 
@@ -73,7 +75,7 @@ You can also right-click any request(s) anywhere in Burp → **Test access contr
 
 | Setting | Description |
 |---|---|
-| Low-privilege identity (headers) | Headers that replace the originals, e.g. `Cookie: session=…` |
+| Low-privilege identities (headers) | Headers that replace the originals, e.g. `Cookie: session=…`. For several roles start each block with a `[role-name]` line; a block may also contain its own `regex => replacement` rules. |
 | Request rewrite rules | `regex => replacement` applied to the whole request (IDs, tenant names, CSRF tokens) |
 | Also test unauthenticated | Send a third copy with the *strip* headers removed |
 | Headers removed for unauth test | Default `Cookie, Authorization, X-Api-Key, X-Auth-Token, …` |
@@ -100,7 +102,7 @@ Every issue includes a full description, remediation advice and highlighted requ
 | Automatic (Proxy-driven) analysis | ✅ | ✅ |
 | Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
 
-Community users get every result in the extension's own table — use *Export CSV* to keep them.
+Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 
 ## Building from source
 
