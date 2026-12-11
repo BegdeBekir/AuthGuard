@@ -1,11 +1,11 @@
 <div align="center">
 
-# AuthGuard
+# WriteProof
 
-**Automatic access-control & IDOR testing — replay every request as a low-privileged and an anonymous user.**
+**Access-control testing for state-changing requests — verified by reading the resource back, not by comparing responses.**
 
-[![build](https://github.com/BegdeBekir/AuthGuard/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/AuthGuard/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/BegdeBekir/AuthGuard?label=release&color=orange)](https://github.com/BegdeBekir/AuthGuard/releases/latest)
+[![build](https://github.com/BegdeBekir/WriteProof/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/WriteProof/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/BegdeBekir/WriteProof?label=release&color=orange)](https://github.com/BegdeBekir/WriteProof/releases/latest)
 ![Burp Suite](https://img.shields.io/badge/Burp%20Suite-Montoya%20API-FF6633)
 ![Java](https://img.shields.io/badge/Java-17%2B-007396)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -16,54 +16,52 @@
 
 ---
 
-AuthGuard watches the traffic of your **high-privileged session** and silently replays every request with the
-cookies / headers of a **low-privileged user** (and optionally with no credentials at all). It then compares the responses with a
-noise-tolerant similarity engine and tells you which endpoints are **BYPASSED**, **SUSPICIOUS** or **ENFORCED**. It is the fastest way
-to find IDOR / BOLA and missing-authorization bugs across a whole application while you simply browse it.
+WriteProof tests whether an attacker can perform a **state-changing request** (POST / PUT / PATCH / DELETE)
+that they should not be allowed to. Instead of comparing the attacker's response with the owner's, it **reads the
+resource back as the owner** and checks whether it actually changed. That is the only reliable signal for a write:
+a server can answer **403 Forbidden while still applying the change**, and it can answer **200 OK while ignoring
+it**. WriteProof reports the first as a confirmed finding and the second as a non-issue.
 
 ## Features
 
-- **Passive-to-active replay** of Proxy traffic (and optionally Repeater) with the low-privilege identity — no manual work.
-- **Header replacement** (`Cookie: …`, `Authorization: Bearer …`, any header) plus **regex rewrite rules** for IDs in paths, bodies or CSRF tokens.
-- **Unauthenticated variant**: strips a configurable list of auth headers to catch endpoints that need no login at all.
-- **Smart verdicts**: token-based similarity that ignores timestamps, CSRF tokens and other volatile values; an optional *enforced* regex (e.g. `Access denied|login`) marks blocked responses.
-- **Three-pane comparison**: *Original*, *Low-priv* and *Unauth* request/response viewers for each row.
-- **Noise control**: in-scope only, skip static files, ignore methods (e.g. `OPTIONS`), test each endpoint once.
-- **Burp issues** for confirmed bypasses (Pro), colour-coded results, CSV export, Send to Repeater / Organizer.
-- All settings are **persisted** across Burp restarts.
-- **Privileged data markers** (new in 1.2): list values only the privileged user may see (an admin e-mail, another tenant's name, an API-key prefix). If a replay leaks one of them it is **BYPASSED** even when the page looks completely different.
-- **Several roles at once** (new in 1.3): put `[user]`, `[support]`, `[other-tenant]` … sections in the identity box, each with its own headers and rewrite rules. Every request is replayed once per role; the verdict column names the roles that got through (e.g. `BYPASSED (support) · ENFORCED (user)`) and each role gets its own viewer tab.
-- **Reports & saved results** (new in 1.3): *Export report…* (HTML / Markdown with evidence) and results that survive a Burp restart.
-- **Access matrix** (new in 1.4): *Access matrix…* writes the classic endpoint × role grid (HTML, Markdown or CSV) — one column per configured role plus *Unauthenticated*, each cell BYPASSED / SUSPICIOUS / ENFORCED. It is built from the saved results, so it also works after a restart, and it is ready to paste into a report.
+- **Read-back verification**: a unique marker is written and the resource is read back as the owner, so every finding is proven, not inferred from a status code.
+- **Control step**: WriteProof first proves, with the owner's own credentials, that the marker is visible in the read-back; if it is not, the endpoint is reported **UNVERIFIABLE** rather than guessed.
+- **The two verdicts response-diffing misses**: **APPLIED DESPITE ERROR** (the change took effect behind a 4xx/redirect) and **NOT APPLIED (2xx response)** (the server answered 200 but changed nothing).
+- **Several attacker identities in one pass** (header overrides + regex rewrite rules, `[name]` blocks) and an optional **no-credentials** variant.
+- **Automatic read-back pairing** (same path for PUT/PATCH/DELETE, the collection or `Location` for POST), with a context-menu override to pin an exact read-back request.
+- **Safe by default**: runs only on an explicit context-menu action; DELETE tests are gated behind an explicit confirmation; the original value is restored after each test; request delay and in-scope controls.
+- Results table with full evidence (control write, control read-back, attacker write, owner read-back), Burp scanner issues for confirmed findings, HTML / Markdown report export, results saved in the project.
 
 ## Compared with similar extensions
 
-Autorize, Auth Analyzer, AuthMatrix and Multi Session Replay also replay traffic with other sessions. AuthGuard's focus is fewer false verdicts and less set-up:
+Autorize, Auth Analyzer, AuthMatrix, Permitter and Multi Session Replay replay traffic with another session and **compare the responses**. That is the right test for reads, but for state-changing requests the response is not a reliable signal. WriteProof is built only for writes:
 
-- **Similarity that ignores volatile values** (timestamps, CSRF tokens, request ids) plus **privileged data markers**, so a bypass is reported even when the page looks different, and a "same length" page is not reported when it is only an error page.
-- **Several roles and an unauthenticated variant in one pass**, each role with its own header set *and* its own regex rewrite rules (e.g. a different tenant id per role).
-- **Access matrix export** (endpoint × role grid in HTML / Markdown / CSV), scanner issues with evidence, reports and results saved in the Burp project.
+- It **reads the resource back as the owner** and decides from whether it actually changed, so it reports the two cases response-diffing gets wrong: a write **applied behind a 403**, and a write **ignored behind a 200**.
+- It **proves the read-back works first** (the control) and reports **UNVERIFIABLE** instead of a false positive when it cannot.
+- It **restores** the original value and gates **DELETE** behind an explicit confirmation, so it is safe to run on real applications.
 
 ## How it works
 
-1. A response arrives in Proxy for an in-scope, non-static request.
-2. AuthGuard rebuilds the request with the low-privilege headers and rewrite rules and sends it (and an unauthenticated copy if enabled).
-3. Each replay is compared with the original:
+1. Pick a state-changing request and choose **WriteProof: test this write**.
+2. WriteProof writes a marker as the **owner** and reads the resource back to prove the marker is visible (the control).
+3. It replays the write with each **attacker identity** and reads the resource back **as the owner**.
 
 | Verdict | Meaning |
 |---|---|
-| **BYPASSED** | Same status class and ≥ 92 % similar body — the low-privileged user got the same data. |
-| **SUSPICIOUS** | Successful status and ≥ 60 % similar — worth a manual look. |
-| **ENFORCED** | Different / error status, or the *enforced* regex matched. |
+| **APPLIED** | The attacker changed the resource and got a 2xx response. |
+| **APPLIED DESPITE ERROR** | The attacker changed the resource although the server answered 4xx / redirected to login. |
+| **NOT APPLIED (2xx response)** | The server answered 2xx but the resource did not change (a response-only check would misreport this). |
+| **NOT APPLIED** | The write was rejected and nothing changed. |
+| **UNVERIFIABLE** | The read-back could not prove or disprove the change. |
 
 ## Installation
 
 ### Prebuilt JAR (recommended)
 
-1. Download **`AuthGuard.jar`** from the [latest release](https://github.com/BegdeBekir/AuthGuard/releases/latest).
+1. Download **`WriteProof.jar`** from the [latest release](https://github.com/BegdeBekir/WriteProof/releases/latest).
 2. In Burp Suite open **Extensions → Installed → Add**.
 3. Set **Extension type** to **Java**, select the downloaded JAR and click **Next**.
-4. The extension loads without errors and a **AuthGuard** tab appears in Burp's main window.
+4. The extension loads without errors and a **WriteProof** tab appears in Burp's main window.
 
 ### Requirements
 
@@ -72,36 +70,26 @@ Autorize, Auth Analyzer, AuthMatrix and Multi Session Replay also replay traffic
 
 ## Usage
 
-1. Log in as the **victim / high-privileged** user in your browser (proxied through Burp).
-2. In another browser (or private window) log in as the **attacker / low-privileged** user and copy its `Cookie` / `Authorization` header.
-3. Open the **AuthGuard** tab, paste the headers into *Low-privilege identities* (one per line; to test several roles, put each under a `[role-name]` line), click **Save settings** and switch the **AuthGuard is OFF** toggle to **ON**.
-4. Browse the application as the high-privileged user. Every request is replayed automatically — watch the table fill up.
-5. Red rows are bypasses. Open the *Original* vs *Low-priv* tabs to verify, then *Send to Repeater*.
-
-You can also right-click any request(s) anywhere in Burp → **Test access control with AuthGuard**.
-
-When you are done, click **Access matrix…** to export the endpoint × role overview for your report.
+1. Log in as the **owner** in your browser (proxied through Burp) and use the app so the write you want to test appears in Proxy.
+2. In another session, obtain the **attacker's** `Cookie` / `Authorization` header. Open the **WriteProof** tab, paste it into *Attacker identities* (one block per identity; start each with a `[name]` line to test several), and **Save settings**.
+3. Right-click the write request anywhere in Burp → **WriteProof: test this write**.
+4. Red rows are confirmed findings. Open the evidence tabs to see the control and the read-back that prove the change.
+5. To test DELETE, tick **I allow DELETE tests to remove test data** first. To force a specific read-back, right-click the GET that returns the resource → **WriteProof: use this as the read-back**.
 
 ## Settings
 
-| Setting | Description |
-|---|---|
-| Low-privilege identities (headers) | Headers that replace the originals, e.g. `Cookie: session=…`. For several roles start each block with a `[role-name]` line; a block may also contain its own `regex => replacement` rules. |
-| Request rewrite rules | `regex => replacement` applied to the whole request (IDs, tenant names, CSRF tokens) |
-| Also test unauthenticated | Send a third copy with the *strip* headers removed |
-| Headers removed for unauth test | Default `Cookie, Authorization, X-Api-Key, X-Auth-Token, …` |
-| 'Access denied' regex | Response text that means "blocked", e.g. `Access denied|Please log in` |
-| Ignore methods | Default `OPTIONS, HEAD` |
-| In-scope only / Skip static files / Test each endpoint once / Include Repeater traffic / Report issues | Noise and reporting toggles |
+- **Attacker identities** — header overrides that replace the owner's, one block per identity; a `[name]` line starts a new identity; a `regex => replacement` line rewrites the raw request (e.g. a tenant id).
+- **Read-back URL / path** — optional; pin the exact request WriteProof should GET to read the resource back.
+- **Headers removed for the no-credentials test** — stripped to build the unauthenticated variant.
+- **Also test with no credentials**, **Restore the original value afterwards**, **Report confirmed findings as Burp issues**, **I allow DELETE tests to remove test data**, **Delay between requests (ms)**.
+
+Scanner issues need Burp Suite Professional; everything else works in Community.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
 ## Reported issues
 
-| Issue | Severity |
-|---|---|
-| Broken access control / IDOR (AuthGuard) | High |
-| Missing authentication (AuthGuard) | High |
+Broken access control on a state-changing request (High) — a confirmed, read-back-verified write by an identity that should not be allowed, including writes applied behind an error response.
 
 Every issue includes a full description, remediation advice and highlighted request/response evidence.
 
@@ -109,8 +97,7 @@ Every issue includes a full description, remediation advice and highlighted requ
 
 | Capability | Professional | Community |
 |---|:---:|:---:|
-| AuthGuard tab and context-menu actions | ✅ | ✅ |
-| Automatic analysis of Proxy traffic (replays Proxy traffic with the other identities) | ✅ | ✅ |
+| WriteProof tab and context-menu actions | ✅ | ✅ |
 | Issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
@@ -126,11 +113,11 @@ Every results table has **Export report…** (an HTML or Markdown report with th
 ## Building from source
 
 Requires a JDK **17 or newer** (`javac`, `jar` on `PATH`). Nothing else: the build script downloads the Montoya API from Maven Central,
-compiles, runs the self-tests and writes `build/AuthGuard.jar`.
+compiles, runs the self-tests and writes `build/WriteProof.jar`.
 
 ```bash
-git clone https://github.com/BegdeBekir/AuthGuard.git
-cd AuthGuard
+git clone https://github.com/BegdeBekir/WriteProof.git
+cd WriteProof
 ./build.sh          # Linux, macOS, Git Bash
 ```
 
@@ -144,20 +131,20 @@ The repository is a standard Maven project (`pom.xml`), so it opens directly in 
 *File → Open →* select the cloned folder. The Montoya API is a `provided` dependency — compiled against, never bundled.
 
 ```bash
-mvn package         # compiles, runs the self-tests, writes target/AuthGuard.jar
+mvn package         # compiles, runs the self-tests, writes target/WriteProof.jar
 mvn package -DskipTests
 ```
 
-The Java package is `io.github.begdebekir.burp.authguard` (reverse-DNS of the author's GitHub Pages domain), so it never clashes with
+The Java package is `io.github.begdebekir.burp.writeproof` (reverse-DNS of the author's GitHub Pages domain), so it never clashes with
 other extensions loaded in the same Burp instance.
 
 The detection logic lives in plain Java classes that are covered by `src/test/java/.../SelfTest.java`; the same tests run in
-[GitHub Actions](https://github.com/BegdeBekir/AuthGuard/actions) on every push.
+[GitHub Actions](https://github.com/BegdeBekir/WriteProof/actions) on every push.
 
 ### Project layout
 
 ```
-src/main/java/io/github/begdebekir/burp/authguard/    extension + detection logic
+src/main/java/io/github/begdebekir/burp/writeproof/    extension + detection logic
 src/main/java/io/github/begdebekir/burp/common/   shared helpers (results table, issues, HTTP, similarity, JSON)
 src/test/java/                               dependency-free self-tests
 pom.xml                                      Maven build (IDE import, `mvn package`)
@@ -168,21 +155,21 @@ build.sh / build.ps1                         one-command build without Maven
 
 | Extension | What it does |
 |---|---|
-| **AuthGuard** (this one) | Autorize-style IDOR / broken access control detection |
-| [JWT-Forge](https://github.com/BegdeBekir/JWT-Forge) | JWT editor, cracker and automatic JWT attack scanner |
-| [OAuth-Auditor](https://github.com/BegdeBekir/OAuth-Auditor) | OAuth 2.0 / OIDC misconfiguration and redirect_uri bypass tester |
-| [ForbiddenBreaker](https://github.com/BegdeBekir/ForbiddenBreaker) | 401 / 403 access-restriction bypass tester |
-| [ReflectScope](https://github.com/BegdeBekir/ReflectScope) | Context-aware reflected input & XSS surface mapper |
+| **WriteProof** (this one) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
+| [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
+| [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
-| [SSRF-Hunter](https://github.com/BegdeBekir/SSRF-Hunter) | Out-of-band SSRF & open-redirect detection with Collaborator |
-| [ParamPhantom](https://github.com/BegdeBekir/ParamPhantom) | Hidden parameter discovery & mass assignment |
-| [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
-| [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
-| [RaceForge](https://github.com/BegdeBekir/RaceForge) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
-| [SecretSweep](https://github.com/BegdeBekir/SecretSweep) | Secrets, API keys & endpoint discovery in responses |
+| [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
+| [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
+| [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
+| [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
+| [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
 
 ## Legal disclaimer
 

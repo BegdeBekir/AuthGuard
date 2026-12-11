@@ -23,13 +23,13 @@ jobs:
         run: bash build.sh
       - uses: actions/upload-artifact@v5
         with:
-          name: AuthGuard
-          path: build/AuthGuard.jar
+          name: WriteProof
+          path: build/WriteProof.jar
       - name: Attach JAR to release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" build/AuthGuard.jar --clobber || gh release create "${GITHUB_REF_NAME}" build/AuthGuard.jar --generate-notes
+        run: gh release upload "${GITHUB_REF_NAME}" build/WriteProof.jar --clobber || gh release create "${GITHUB_REF_NAME}" build/WriteProof.jar --generate-notes
 
   maven:
     runs-on: ubuntu-latest
