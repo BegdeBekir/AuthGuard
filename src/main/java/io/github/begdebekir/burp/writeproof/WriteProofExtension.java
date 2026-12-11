@@ -2,16 +2,17 @@ package io.github.begdebekir.burp.writeproof;
 
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
-import burp.api.montoya.core.ToolType;
-import burp.api.montoya.http.handler.HttpHandler;
-import burp.api.montoya.http.handler.HttpRequestToBeSent;
-import burp.api.montoya.http.handler.HttpResponseReceived;
-import burp.api.montoya.http.handler.RequestToBeSentAction;
-import burp.api.montoya.http.handler.ResponseReceivedAction;
+import burp.api.montoya.http.Http;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.scanner.AuditResult;
+import burp.api.montoya.scanner.ConsolidationAction;
+import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import burp.api.montoya.scanner.scancheck.ActiveScanCheck;
+import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import io.github.begdebekir.burp.common.Issues;
@@ -41,11 +42,31 @@ import java.util.concurrent.atomic.AtomicInteger;
  * ({@link Verdict#NOT_APPLIED_BUT_2XX}). Both are mistakes a tool that only compares responses makes.</p>
  */
 public class WriteProofExtension implements BurpExtension {
-    static final String NAME = "WriteProof";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab keeps the short name. */
+    static final String NAME = "WriteProof \u2013 Write-Access Control Tester";
+    static final String TAB = "WriteProof";
+
+    /**
+     * Every setting the engine needs, read from the Swing components on the event thread only. Tests run on worker or
+     * scanner threads and receive this immutable snapshot, so no Swing component is ever read off the EDT.
+     */
+    record Settings(String identities, String readBack, String strip, boolean unauth, boolean deletesAllowed,
+                    boolean reportIssues, boolean restore, int delayMs) {
+        static final Settings DEFAULTS = new Settings("", "", "Cookie, Authorization", false, false, true, true, 0);
+
+        List<Identity> ids() {
+            List<Identity> ids = new ArrayList<>(Identity.parse(identities));
+            if (unauth) ids.add(Identity.anonymous(strip));
+            return ids;
+        }
+    }
+
+    /** Latest snapshot, refreshed on the EDT whenever a setting changes; read by the active scan check. */
+    private volatile Settings current = Settings.DEFAULTS;
 
     private MontoyaApi api;
     private ExecutorService pool;
-    private ResultsTable table;
+    private volatile ResultsTable table;
     private final AtomicInteger counter = new AtomicInteger();
     private final AtomicInteger findings = new AtomicInteger();
 
@@ -58,6 +79,7 @@ public class WriteProofExtension implements BurpExtension {
     private JCheckBox restoreAfter;
     private JSpinner delayMs;
     private JLabel stats;
+    private JLabel problem;
 
     @Override
     public void initialize(MontoyaApi api) {
@@ -67,15 +89,17 @@ public class WriteProofExtension implements BurpExtension {
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
         });
         api.userInterface().registerContextMenuItemsProvider(new Menu());
+        api.scanner().registerActiveScanCheck(new Active(), ScanCheckType.PER_REQUEST);
         api.extension().registerUnloadingHandler(() -> {
             if (table != null) table.saveNow();
             if (pool != null) pool.shutdownNow();
         });
         api.logging().logToOutput(NAME + " loaded — right-click a POST/PUT/PATCH/DELETE request and choose "
-                + "\"WriteProof: test this write\" after setting an attacker identity in the WriteProof tab.");
+                + "\"WriteProof: test this write\" after setting an attacker identity in the WriteProof tab. "
+                + "Once an identity is set, active scans also run WriteProof on POST/PUT/PATCH requests (never DELETE).");
     }
 
     // ------------------------------------------------------------------ UI
@@ -98,8 +122,24 @@ public class WriteProofExtension implements BurpExtension {
         autoConfirmDeletes = new JCheckBox("I allow DELETE tests to remove test data", Ui.prefBool(api, "wp.delok", false));
         delayMs = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "wp.delay", "0"), 0), 0, 10000, 50));
         stats = new JLabel("Tested: 0 | Confirmed: 0");
+        problem = Ui.plainLabel(" ");
+        problem.setForeground(new Color(0xC0, 0x30, 0x30));
 
         JButton save = Ui.button("Save settings", e -> saveSettings());
+        Runnable refresh = () -> { current = settings(); showProblems(); };
+        javax.swing.event.DocumentListener dl = new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { refresh.run(); }
+        };
+        identities.getDocument().addDocumentListener(dl);
+        readBackOverride.getDocument().addDocumentListener(dl);
+        unauthStrip.getDocument().addDocumentListener(dl);
+        for (JCheckBox b : new JCheckBox[]{testUnauth, restoreAfter, reportIssues, autoConfirmDeletes})
+            b.addItemListener(e -> refresh.run());
+        delayMs.addChangeListener(e -> refresh.run());
+        current = settings();
+        showProblems();
 
         JPanel left = Ui.stack(
                 Ui.titled("Attacker identities (headers; [name] lines for several)", Ui.scroll(identities)));
@@ -109,7 +149,8 @@ public class WriteProofExtension implements BurpExtension {
                 Ui.field("Delay between requests (ms): ", delayMs),
                 Ui.row(testUnauth, restoreAfter),
                 Ui.row(reportIssues, autoConfirmDeletes),
-                Ui.row(save, stats));
+                Ui.row(save, stats),
+                problem);
         JPanel config = new JPanel(new GridLayout(1, 2, 8, 0));
         config.add(left);
         config.add(right);
@@ -118,7 +159,7 @@ public class WriteProofExtension implements BurpExtension {
                 new String[]{"#", "Method", "URL", "Identity", "Response", "Read-back", "Verdict"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class});
         table.persistIn("table");
-        table.setReportTitle("WriteProof — state-changing access control");
+        table.setReportTitle("WriteProof — write-access control");
         table.setColumnWidths(45, 70, 440, 120, 90, 110, 200);
 
         JPanel top = new JPanel(new BorderLayout());
@@ -134,7 +175,21 @@ public class WriteProofExtension implements BurpExtension {
         return root;
     }
 
+    /** Reads every setting from the Swing components. Must be called on the EDT. */
+    private Settings settings() {
+        return new Settings(identities.getText(), readBackOverride.getText(), unauthStrip.getText(),
+                testUnauth.isSelected(), autoConfirmDeletes.isSelected(), reportIssues.isSelected(),
+                restoreAfter.isSelected(), (Integer) delayMs.getValue());
+    }
+
+    /** Shows invalid rewrite rules under the settings. Must be called on the EDT. */
+    private void showProblems() {
+        List<String> bad = Identity.invalidRules(identities.getText());
+        problem.setText(bad.isEmpty() ? " " : "Invalid rewrite rule (it will be skipped): " + String.join("; ", bad));
+    }
+
     private void saveSettings() {
+        showProblems();
         Ui.savePref(api, "wp.ids", identities.getText());
         Ui.savePref(api, "wp.readback", readBackOverride.getText());
         Ui.savePref(api, "wp.strip", unauthStrip.getText());
@@ -151,128 +206,192 @@ public class WriteProofExtension implements BurpExtension {
 
     // ------------------------------------------------------------------ engine
 
-    private void pause() {
-        int d = (Integer) delayMs.getValue();
-        if (d > 0) Workers.sleep(d);
-    }
+    /**
+     * One test of one write request. Holds the settings snapshot and the {@link Http} to send with (Burp's scanner
+     * connection for active scans, {@code api.http()} for the context-menu action); collects the issues it confirms.
+     */
+    private final class Run {
+        final Settings s;
+        final Http http;
+        final List<AuditIssue> issues = new ArrayList<>();
 
-    private HttpRequestResponse ownerGet(HttpRequest readBack) {
-        HttpRequestResponse rr = Net.send(api, readBack);
-        pause();
-        return rr;
-    }
+        Run(Settings s, Http http) {
+            this.s = s;
+            this.http = http;
+        }
 
-    /** Test one write request against every configured identity. Runs on the worker pool. */
-    void test(HttpRequestResponse base) {
-        try {
+        HttpRequestResponse send(HttpRequest req) {
+            HttpRequestResponse rr = Net.send(http, req);
+            if (s.delayMs() > 0) Workers.sleep(s.delayMs());
+            return rr;
+        }
+
+        /** Tests one write request against every configured identity. Runs on a worker or scanner thread. */
+        void test(HttpRequestResponse base) {
             HttpRequest owner = base.request();
-            String method = owner.method().toUpperCase(Locale.ROOT);
-            boolean isDelete = method.equals("DELETE");
-            if (isDelete && !autoConfirmDeletes.isSelected()) {
-                log("skipped DELETE " + owner.url() + " — tick \"I allow DELETE tests to remove test data\" to run it.");
-                addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · DELETE not confirmed", null);
-                return;
-            }
-            List<Identity> ids = identities();
-            if (ids.isEmpty()) {
-                log("no attacker identity configured — add one in the WriteProof tab.");
-                return;
-            }
-
-            if (isDelete) { testDelete(base, owner, ids); return; }
-
-            // Pick a markable field whose marker is visible in the read-back (the control).
-            List<ReadBack.Field> fields = ReadBack.fields(owner);
-            ReadBack.Field field = null;
-            HttpRequestResponse controlWrite = null, controlRead = null;
-            String why = "no writable text field in the body to mark";
-            for (ReadBack.Field f : fields) {
-                String a = ReadBack.marker();
-                HttpRequest w = ReadBack.mark(owner, f, a);
-                HttpRequestResponse wr = Net.send(api, w);
-                pause();
-                HttpRequest rb = ReadBack.readBack(owner, readBackOverride.getText(), locationOf(wr));
-                if (rb == null) { why = "could not determine a read-back request"; break; }
-                HttpRequestResponse rr = ownerGet(rb);
-                if (rr != null && ReadBack.contains(Net.body(rr), a)) {
-                    field = f; controlWrite = wr; controlRead = rr;
-                    break;
+            try {
+                String method = owner.method().toUpperCase(Locale.ROOT);
+                boolean isDelete = method.equals("DELETE");
+                if (isDelete && !s.deletesAllowed()) {
+                    log("skipped DELETE " + owner.url() + " — tick \"I allow DELETE tests to remove test data\" to run it.");
+                    addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · DELETE not confirmed", null);
+                    return;
                 }
-                why = "the owner's own write of a marker was not visible when the resource was read back "
-                        + "(field \"" + f.name() + "\") — WriteProof cannot verify this endpoint";
-            }
-            if (field == null) {
-                addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · " + why, controlRead);
-                return;
-            }
+                List<Identity> ids = s.ids();
+                for (String bad : Identity.invalidRules(s.identities()))
+                    api.logging().logToError(TAB + ": invalid rewrite rule skipped while testing " + owner.url() + ": " + bad);
+                if (ids.isEmpty()) {
+                    log("no attacker identity configured — add one in the WriteProof tab.");
+                    return;
+                }
 
-            // Restore the owner's original value before attacker tests so each starts from a known state.
-            restore(owner, field);
+                if (isDelete) { testDelete(base, owner, ids); return; }
 
-            for (Identity id : ids) {
-                String b = ReadBack.marker();
-                HttpRequest write = ReadBack.mark(owner, field, b);
-                HttpRequest attackerWrite = id.unauth ? Identity.stripAuth(write, unauthStrip.getText()) : id.apply(write);
-                HttpRequestResponse aw = Net.send(api, attackerWrite);
-                pause();
-                HttpRequest rb = ReadBack.readBack(owner, readBackOverride.getText(), locationOf(aw));
-                HttpRequestResponse ar = rb == null ? null : ownerGet(rb);
-                boolean applied = ar != null && ReadBack.contains(Net.body(ar), b);
-                boolean ok2xx = Net.status(aw) >= 200 && Net.status(aw) < 300;
-                Verdict v;
-                if (applied) v = ok2xx ? Verdict.APPLIED : Verdict.APPLIED_DESPITE_ERROR;
-                else v = ok2xx ? Verdict.NOT_APPLIED_BUT_2XX : Verdict.NOT_APPLIED;
+                // Pick a markable field whose marker is visible in the read-back (the control).
+                List<ReadBack.Field> fields = ReadBack.fields(owner);
+                ReadBack.Field field = null;
+                HttpRequestResponse controlWrite = null, controlRead = null;
+                String why = "no writable text field in the body to mark";
+                for (ReadBack.Field f : fields) {
+                    String a = ReadBack.marker();
+                    HttpRequestResponse wr = send(ReadBack.mark(owner, f, a));
+                    HttpRequest rb = ReadBack.readBack(owner, s.readBack(), locationOf(wr));
+                    if (rb == null) { why = "could not determine a read-back request"; break; }
+                    HttpRequestResponse rr = send(rb);
+                    if (rr != null && ReadBack.contains(Net.body(rr), a)) {
+                        field = f; controlWrite = wr; controlRead = rr;
+                        break;
+                    }
+                    why = "the owner's own write of a marker was not visible when the resource was read back "
+                            + "(field \"" + f.name() + "\") — WriteProof cannot verify this endpoint";
+                }
+                if (field == null) {
+                    addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · " + why, controlRead);
+                    return;
+                }
+
+                // Restore the owner's original value before attacker tests so each starts from a known state.
                 restore(owner, field);
-                recordResult(owner, base, id, v, field.name(), controlWrite, controlRead, aw, ar);
+
+                for (Identity id : ids) {
+                    String b = ReadBack.marker();
+                    HttpRequest write = ReadBack.mark(owner, field, b);
+                    HttpRequest attackerWrite = id.unauth ? Identity.stripAuth(write, s.strip()) : id.apply(write);
+                    HttpRequestResponse aw = send(attackerWrite);
+                    HttpRequest rb = ReadBack.readBack(owner, s.readBack(), locationOf(aw));
+                    HttpRequestResponse ar = rb == null ? null : send(rb);
+                    boolean applied = ar != null && ReadBack.contains(Net.body(ar), b);
+                    boolean ok2xx = Net.status(aw) >= 200 && Net.status(aw) < 300;
+                    Verdict v;
+                    if (applied) v = ok2xx ? Verdict.APPLIED : Verdict.APPLIED_DESPITE_ERROR;
+                    else v = ok2xx ? Verdict.NOT_APPLIED_BUT_2XX : Verdict.NOT_APPLIED;
+                    restore(owner, field);
+                    recordResult(owner, base, id, v, field.name(), controlWrite, controlRead, aw, ar);
+                }
+            } catch (RuntimeException t) {
+                api.logging().logToError(NAME + ": error testing " + owner.method() + " " + owner.url() + ": " + t, t);
             }
-        } catch (Throwable t) {
-            log("error testing " + base.request().url() + ": " + t);
-            api.logging().logToError(sw(t));
+        }
+
+        private void testDelete(HttpRequestResponse base, HttpRequest owner, List<Identity> ids) {
+            HttpRequest rb = ReadBack.readBack(owner, s.readBack(), null);
+            if (rb == null) { addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · no read-back for DELETE", null); return; }
+            HttpRequestResponse before = send(rb);
+            boolean existed = before != null && Net.status(before) >= 200 && Net.status(before) < 300;
+            if (!existed) { addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · resource not readable before the test (status "
+                    + Net.status(before) + ")", before); return; }
+            for (Identity id : ids) {
+                HttpRequest del = id.unauth ? Identity.stripAuth(owner, s.strip()) : id.apply(owner);
+                HttpRequestResponse dr = send(del);
+                HttpRequestResponse after = send(rb);
+                boolean gone = after == null || Net.status(after) == 404 || Net.status(after) == 410
+                        || Net.status(after) >= 400;
+                boolean ok2xx = Net.status(dr) >= 200 && Net.status(dr) < 300;
+                Verdict v = gone ? (ok2xx ? Verdict.APPLIED : Verdict.APPLIED_DESPITE_ERROR)
+                                 : (ok2xx ? Verdict.NOT_APPLIED_BUT_2XX : Verdict.NOT_APPLIED);
+                recordResult(owner, base, id, v, "(delete)", before, before, dr, after);
+            }
+        }
+
+        private void recordResult(HttpRequest owner, HttpRequestResponse base, Identity id, Verdict v, String field,
+                                  HttpRequestResponse controlWrite, HttpRequestResponse controlRead,
+                                  HttpRequestResponse attackerWrite, HttpRequestResponse attackerRead) {
+            LinkedHashMap<String, HttpRequestResponse> msgs = new LinkedHashMap<>();
+            msgs.put("Owner request", base);
+            if (controlWrite != null) msgs.put("Control: owner write", controlWrite);
+            if (controlRead != null) msgs.put("Control: owner read-back", controlRead);
+            if (attackerWrite != null) msgs.put("Attacker write: " + id.name, attackerWrite);
+            if (attackerRead != null) msgs.put("Owner read-back after: " + id.name, attackerRead);
+            addRow(owner, id.name, attackerWrite == null ? base : attackerWrite, msgs, v,
+                    v.label + (field == null ? "" : " · field " + field), controlRead);
+            if (v.isFinding()) {
+                findings.incrementAndGet();
+                issues.add(issue(base, id, v, attackerWrite, attackerRead));
+            }
+            Ui.later(() -> { if (stats != null) stats.setText("Tested: " + counter.get() + " | Confirmed: " + findings.get()); });
+        }
+
+        private void restore(HttpRequest owner, ReadBack.Field field) {
+            if (!s.restore() || field == null || field.original() == null) return;
+            try {
+                send(ReadBack.mark(owner, field, field.original()));
+            } catch (RuntimeException e) {
+                api.logging().logToError(NAME + ": could not restore field \"" + field.name() + "\" of " + owner.url()
+                        + " to its original value: " + e, e);
+            }
         }
     }
 
-    private void testDelete(HttpRequestResponse base, HttpRequest owner, List<Identity> ids) {
-        HttpRequest rb = ReadBack.readBack(owner, readBackOverride.getText(), null);
-        if (rb == null) { addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · no read-back for DELETE", null); return; }
-        HttpRequestResponse before = ownerGet(rb);
-        boolean existed = before != null && Net.status(before) >= 200 && Net.status(before) < 300;
-        if (!existed) { addRow(owner, "—", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · resource not readable before the test (status "
-                + Net.status(before) + ")", before); return; }
-        for (Identity id : ids) {
-            HttpRequest del = id.unauth ? Identity.stripAuth(owner, unauthStrip.getText()) : id.apply(owner);
-            HttpRequestResponse dr = Net.send(api, del);
-            pause();
-            HttpRequestResponse after = ownerGet(rb);
-            boolean gone = after == null || Net.status(after) == 404 || Net.status(after) == 410
-                    || (existed && Net.status(after) >= 400);
-            boolean ok2xx = Net.status(dr) >= 200 && Net.status(dr) < 300;
-            Verdict v = gone ? (ok2xx ? Verdict.APPLIED : Verdict.APPLIED_DESPITE_ERROR)
-                             : (ok2xx ? Verdict.NOT_APPLIED_BUT_2XX : Verdict.NOT_APPLIED);
-            recordResult(owner, base, id, v, "(delete)", before, before, dr, after);
+    /** Context-menu action: runs on the worker pool with settings captured on the EDT. */
+    void testFromMenu(HttpRequestResponse base, Settings s) {
+        Run run = new Run(s, api.http());
+        run.test(base);
+        if (!s.reportIssues()) return;
+        for (AuditIssue i : run.issues) {
+            try {
+                // A manual test is not a scanner task, so its confirmed findings are added to the site map.
+                api.siteMap().add(i);
+            } catch (RuntimeException e) {
+                api.logging().logToError(NAME + ": could not add the issue to the site map (Burp issues need "
+                        + "Burp Suite Professional; the result is still in the WriteProof table): " + e);
+            }
         }
     }
 
-    private void recordResult(HttpRequest owner, HttpRequestResponse base, Identity id, Verdict v, String field,
-                              HttpRequestResponse controlWrite, HttpRequestResponse controlRead,
-                              HttpRequestResponse attackerWrite, HttpRequestResponse attackerRead) {
-        LinkedHashMap<String, HttpRequestResponse> msgs = new LinkedHashMap<>();
-        msgs.put("Owner request", base);
-        if (controlWrite != null) msgs.put("Control: owner write", controlWrite);
-        if (controlRead != null) msgs.put("Control: owner read-back", controlRead);
-        if (attackerWrite != null) msgs.put("Attacker write: " + id.name, attackerWrite);
-        if (attackerRead != null) msgs.put("Owner read-back after: " + id.name, attackerRead);
-        addRow(owner, id.name, attackerWrite == null ? base : attackerWrite, msgs, v,
-                v.label + (field == null ? "" : " · field " + field), controlRead);
-        if (v.isFinding()) {
-            findings.incrementAndGet();
-            if (reportIssues.isSelected()) report(base, id, v, attackerWrite, attackerRead);
+    /**
+     * Active scan check (Burp Suite Professional): when an attacker identity is configured, Burp's scanner runs
+     * WriteProof on POST / PUT / PATCH requests it audits and Burp manages scheduling, de-duplication and the issue
+     * lifecycle. DELETE requests are never tested by the scanner.
+     */
+    private final class Active implements ActiveScanCheck {
+        @Override public String checkName() { return "WriteProof write-access control"; }
+
+        @Override
+        public AuditResult doCheck(HttpRequestResponse base, AuditInsertionPoint ip, Http http) {
+            Settings s = current;
+            if (base == null || base.request() == null || !scannable(base.request()) || s.ids().isEmpty())
+                return AuditResult.auditResult();
+            Run run = new Run(s, http);
+            run.test(base);
+            return AuditResult.auditResult(run.issues);
         }
-        Ui.later(() -> stats.setText("Tested: " + counter.get() + " | Confirmed: " + findings.get()));
+
+        @Override
+        public ConsolidationAction consolidateIssues(AuditIssue existing, AuditIssue newIssue) {
+            return Issues.consolidate(existing, newIssue);
+        }
+    }
+
+    static boolean scannable(HttpRequest req) {
+        String m = req.method().toUpperCase(Locale.ROOT);
+        return m.equals("POST") || m.equals("PUT") || m.equals("PATCH");
     }
 
     private void addRow(HttpRequest owner, String identity, HttpRequestResponse responseRr,
                         LinkedHashMap<String, HttpRequestResponse> msgs, Verdict v, String verdictCell,
                         HttpRequestResponse readBackRr) {
+        ResultsTable t = table;
+        if (t == null) return; // the tab is still being built
         Color color = v == Verdict.APPLIED || v == Verdict.APPLIED_DESPITE_ERROR ? ResultsTable.RED
                 : v == Verdict.NOT_APPLIED_BUT_2XX ? ResultsTable.YELLOW : null;
         LinkedHashMap<String, HttpRequestResponse> m = msgs != null ? msgs : new LinkedHashMap<>();
@@ -280,35 +399,19 @@ public class WriteProofExtension implements BurpExtension {
             if (responseRr != null) m.put("Owner request", responseRr);
             if (readBackRr != null) m.put("Read-back", readBackRr);
         }
-        table.add(new Object[]{
+        t.add(new Object[]{
                 counter.incrementAndGet(), owner.method(), owner.url(), identity,
                 responseRr == null ? "—" : Net.status(responseRr) + " / " + Net.length(responseRr),
                 readBackRr == null ? "—" : Net.status(readBackRr) + " / " + Net.length(readBackRr),
                 verdictCell}, color, m);
     }
 
-    private void restore(HttpRequest owner, ReadBack.Field field) {
-        if (!restoreAfter.isSelected() || field == null || field.original() == null) return;
-        try {
-            Net.send(api, ReadBack.mark(owner, field, field.original()));
-            pause();
-        } catch (RuntimeException ignored) {
-            // best effort
-        }
-    }
-
-    private String locationOf(HttpRequestResponse rr) {
+    private static String locationOf(HttpRequestResponse rr) {
         if (rr == null || !rr.hasResponse() || !rr.response().hasHeader("Location")) return null;
         return rr.response().headerValue("Location");
     }
 
-    List<Identity> identities() {
-        List<Identity> ids = new ArrayList<>(Identity.parse(identities.getText()));
-        if (testUnauth.isSelected()) ids.add(Identity.anonymous(unauthStrip.getText()));
-        return ids;
-    }
-
-    private void report(HttpRequestResponse base, Identity id, Verdict v, HttpRequestResponse aw, HttpRequestResponse ar) {
+    private AuditIssue issue(HttpRequestResponse base, Identity id, Verdict v, HttpRequestResponse aw, HttpRequestResponse ar) {
         String who = id.unauth ? "with <b>no credentials</b>" : "as the identity <b>" + Text.html(id.name) + "</b>";
         String headline = v == Verdict.APPLIED_DESPITE_ERROR
                 ? "The write was <b>applied although the server returned an error / login response</b> (status "
@@ -319,29 +422,19 @@ public class WriteProofExtension implements BurpExtension {
                 + "change had taken effect, which proves the server did not enforce authorization on this write.<br><br>"
                 + headline + "<br><br>WriteProof confirmed this by writing a unique marker and reading it back; the "
                 + "evidence requests are attached.";
-        try {
-            api.siteMap().add(Issues.issue(
-                    "Broken access control on a state-changing request (WriteProof)",
-                    detail,
-                    "Enforce authorization on the server for every state-changing request, based on the authenticated "
-                        + "user and the object being modified. Decide access before applying the change, and deny by default.",
-                    "Broken access control on writes lets users modify or delete data they do not own (IDOR / BOLA) or "
-                        + "perform actions reserved for other roles. The response status is not a reliable signal: a server "
-                        + "can answer with an error while still applying the change.",
-                    base, AuditIssueSeverity.HIGH, AuditIssueConfidence.FIRM,
-                    base, aw, ar));
-        } catch (Exception e) {
-            // Community edition: issues are unavailable; the table still shows the result.
-        }
+        return Issues.issue(
+                "Broken access control on a state-changing request (WriteProof)",
+                detail,
+                "Enforce authorization on the server for every state-changing request, based on the authenticated "
+                    + "user and the object being modified. Decide access before applying the change, and deny by default.",
+                "Broken access control on writes lets users modify or delete data they do not own (IDOR / BOLA) or "
+                    + "perform actions reserved for other roles. The response status is not a reliable signal: a server "
+                    + "can answer with an error while still applying the change.",
+                base, AuditIssueSeverity.HIGH, AuditIssueConfidence.FIRM,
+                base, aw, ar);
     }
 
-    private void log(String s) { api.logging().logToOutput(NAME + ": " + s); }
-
-    private static String sw(Throwable t) {
-        java.io.StringWriter w = new java.io.StringWriter();
-        t.printStackTrace(new java.io.PrintWriter(w));
-        return w.toString();
-    }
+    private void log(String s) { api.logging().logToOutput(TAB + ": " + s); }
 
     private final class Menu implements ContextMenuItemsProvider {
         @Override
@@ -353,15 +446,21 @@ public class WriteProofExtension implements BurpExtension {
             if (writes.isEmpty()) return List.of();
             JMenuItem item = new JMenuItem("WriteProof: test this write (" + writes.size() + ")");
             item.addActionListener(e -> {
+                // Runs on the EDT: capture every setting here, the worker threads never touch Swing components.
+                Settings s = identities == null ? current : settings();
                 for (HttpRequestResponse rr : writes) {
                     Workers.run(api, pool, () -> {
                         HttpRequestResponse b = Net.ok(rr) ? rr : Net.send(api, rr.request());
-                        if (b != null) test(b);
+                        if (b == null) {
+                            api.logging().logToError(TAB + ": could not fetch a baseline for " + rr.request().url());
+                            return;
+                        }
+                        testFromMenu(b, s);
                     });
                 }
             });
             JMenuItem pin = new JMenuItem("WriteProof: use this as the read-back (GET)");
-            pin.setEnabled(sel.size() == 1 && sel.get(0) != null);
+            pin.setEnabled(sel.size() == 1 && sel.get(0) != null && readBackOverride != null);
             pin.addActionListener(e -> {
                 readBackOverride.setText(sel.get(0).request().url());
                 saveSettings();

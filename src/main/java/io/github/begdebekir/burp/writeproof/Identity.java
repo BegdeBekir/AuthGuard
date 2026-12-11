@@ -58,6 +58,21 @@ public final class Identity {
         return out;
     }
 
+    /** Rewrite rules whose regular expression does not compile, as messages for the user (empty when all are valid). */
+    public static List<String> invalidRules(String text) {
+        List<String> out = new ArrayList<>();
+        for (Identity id : parse(text)) {
+            for (String[] rule : id.rules) {
+                try {
+                    java.util.regex.Pattern.compile(rule[0]);
+                } catch (PatternSyntaxException e) {
+                    out.add("[" + id.name + "] rule \"" + rule[0] + "\": " + e.getDescription());
+                }
+            }
+        }
+        return out;
+    }
+
     /** Apply this identity to the owner's request: replace the named headers and run the rewrite rules. */
     public HttpRequest apply(HttpRequest owner) {
         HttpRequest r = owner;
@@ -70,7 +85,7 @@ public final class Identity {
                     String next = raw.replaceAll(rule[0], rule[1]);
                     if (!next.equals(raw)) { raw = next; changed = true; }
                 } catch (PatternSyntaxException | IndexOutOfBoundsException ignored) {
-                    // a bad rule is skipped; the caller logs it
+                    // a bad rule is skipped: Save settings and every test report it (see invalidRules)
                 }
             }
             if (changed) r = HttpRequest.httpRequest(r.httpService(), raw);

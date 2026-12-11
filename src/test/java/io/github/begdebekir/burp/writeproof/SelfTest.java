@@ -27,6 +27,11 @@ public final class SelfTest {
         T.eq("rule replacement", "tenant_id=2", multi.get(1).rules.get(0)[1]);
         T.check("a colon line is a header, not a rule", multi.get(0).headers.size() == 1);
         T.check("blank text = no identities", Identity.parse("# only a comment\n\n").isEmpty());
+        T.check("valid rewrite rules: no problems", Identity.invalidRules("[b]\nCookie: s=1\ntenant_id=1 => tenant_id=2\n").isEmpty());
+        List<String> bad = Identity.invalidRules("[b]\nuser=(\\d+ => user=2\n");
+        T.check("invalid rewrite rule reported", bad.size() == 1 && bad.get(0).contains("[b]") && bad.get(0).contains("user=("));
+        T.check("WriteProof.Settings.ids adds the no-credentials identity",
+                new WriteProofExtension.Settings("Cookie: s=1", "", "Cookie", true, false, true, true, 0).ids().size() == 2);
 
         // ---- looksLikeText heuristics
         T.check("plain text is markable", ReadBack.looksLikeText("My note"));

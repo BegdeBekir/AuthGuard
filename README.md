@@ -29,7 +29,8 @@ it**. WriteProof reports the first as a confirmed finding and the second as a no
 - **The two verdicts response-diffing misses**: **APPLIED DESPITE ERROR** (the change took effect behind a 4xx/redirect) and **NOT APPLIED (2xx response)** (the server answered 200 but changed nothing).
 - **Several attacker identities in one pass** (header overrides + regex rewrite rules, `[name]` blocks) and an optional **no-credentials** variant.
 - **Automatic read-back pairing** (same path for PUT/PATCH/DELETE, the collection or `Location` for POST), with a context-menu override to pin an exact read-back request.
-- **Safe by default**: runs only on an explicit context-menu action; DELETE tests are gated behind an explicit confirmation; the original value is restored after each test; request delay and in-scope controls.
+- **Burp Scanner integration** (Professional): once an attacker identity is set, active scans run WriteProof on the POST / PUT / PATCH requests they audit, and Burp schedules the work, de-duplicates and manages the issues. The scanner never runs DELETE tests.
+- **Safe by default**: nothing is sent until you choose the context-menu action or start an active scan with an identity configured; DELETE tests run only from the context menu and only after an explicit confirmation; the original value is restored after each test; request delay control.
 - Results table with full evidence (control write, control read-back, attacker write, owner read-back), Burp scanner issues for confirmed findings, HTML / Markdown report export, results saved in the project.
 
 ## Compared with similar extensions
